@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Gemini Conversation Exporter
+// @name         Gemini Conversation Exporter (PR Candidate Test)
 // @namespace    local.gemini-web-exporter
-// @version      0.1.8
-// @description  Export the current Gemini conversation as validated Markdown using Gemini's own paginated history data.
+// @version      0.1.10
+// @description  Export the current Gemini conversation as validated Markdown, recognizing user-stopped responses without relaxing fail-closed validation.
 // @author       dikelps
 // @license      MIT
 // @homepageURL  https://github.com/dikelps/gemini-conversation-exporter
@@ -197,10 +197,31 @@
 
       const seconds = Number(timestampTuple[0]);
       const nanoseconds = Number(timestampTuple[1] || 0);
-      const milliseconds = seconds * 1000 + nanoseconds / 1_000_000;
+      const milliseconds = seconds * 1000 + nanoseconds / 1000000;
       const date = new Date(milliseconds);
 
       return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    }
+
+    function hasTextContent(candidate) {
+      return (
+        Array.isArray(candidate) &&
+        typeof candidate?.[1]?.[0] === "string" &&
+        candidate[1][0].trim().length > 0
+      );
+    }
+
+    function isEmptyStoppedCandidate(rawTurn, candidate) {
+      return (
+        rawTurn?.[3]?.[10] === true &&
+        Array.isArray(candidate) &&
+        typeof candidate[0] === "string" &&
+        Array.isArray(candidate[1]) &&
+        candidate[1].length > 0 &&
+        candidate[1].every(
+          (part) => typeof part === "string" && part.trim().length === 0,
+        )
+      );
     }
 
     function extractSelectedCandidate(rawTurn) {
@@ -209,13 +230,28 @@
         return null;
       }
 
-      return (
-        candidates.find(
+      const preferredCandidateId =
+        typeof rawTurn?.[3]?.[3] === "string" ? rawTurn[3][3] : null;
+
+      if (preferredCandidateId) {
+        const preferred = candidates.find(
           (candidate) =>
             Array.isArray(candidate) &&
-            typeof candidate?.[1]?.[0] === "string" &&
-            candidate[1][0].length > 0,
-        ) || null
+            candidate[0] === preferredCandidateId &&
+            (hasTextContent(candidate) ||
+              isEmptyStoppedCandidate(rawTurn, candidate)),
+        );
+        if (preferred) {
+          return preferred;
+        }
+      }
+
+      return (
+        candidates.find((candidate) => hasTextContent(candidate)) ||
+        candidates.find((candidate) =>
+          isEmptyStoppedCandidate(rawTurn, candidate),
+        ) ||
+        null
       );
     }
 
@@ -228,6 +264,8 @@
       const userMarkdown = rawTurn?.[2]?.[0]?.[0];
       const candidate = extractSelectedCandidate(rawTurn);
       const assistantMarkdown = candidate?.[1]?.[0];
+      const assistantStopped =
+        rawTurn?.[3]?.[10] === true && candidate !== null;
 
       return {
         conversationId:
@@ -248,6 +286,7 @@
           typeof userMarkdown === "string" ? userMarkdown : "",
         assistantMarkdown:
           typeof assistantMarkdown === "string" ? assistantMarkdown : "",
+        assistantStopped,
         timestamp: timestampToIso(rawTurn?.[4]),
         sourceIndex,
       };
@@ -299,6 +338,7 @@
       invariant(turns.length > 0, "Gemini returned no conversation turns.");
 
       const missing = [];
+      const stoppedTurns = [];
       const responseIds = new Set();
       const duplicateResponseIds = [];
       const bodyFingerprints = new Set();
@@ -311,7 +351,10 @@
         if (!turn.userMarkdown.trim()) {
           missing.push(`turn ${index + 1} user message`);
         }
-        if (!turn.assistantMarkdown.trim()) {
+        if (turn.assistantStopped) {
+          stoppedTurns.push(index + 1);
+        }
+        if (!turn.assistantMarkdown.trim() && !turn.assistantStopped) {
           missing.push(`turn ${index + 1} Gemini response`);
         }
 
@@ -357,7 +400,7 @@
           ["user", turn.userMarkdown],
           ["Gemini", turn.assistantMarkdown],
         ]) {
-          if (countOccurrences(markdown, /```/g) % 2 !== 0) {
+          if (countOccurrences(markdown, /\x60{3}/g) % 2 !== 0) {
             markdownWarnings.push(
               `turn ${index + 1} ${role} text has an unbalanced code fence`,
             );
@@ -396,6 +439,7 @@
 
       return {
         turnCount: turns.length,
+        stoppedTurns,
         duplicateBodies,
         timestampRegressions,
         markdownWarnings,
@@ -416,11 +460,11 @@
     function turnPreview(markdown, maxLength = 72) {
       const plainText = normalizeBlock(markdown)
         .replace(/<!--[\s\S]*?-->/g, " ")
-        .replace(/```[^\n]*\n?/g, " ")
+        .replace(/\x60{3}[^\n]*\n?/g, " ")
         .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
         .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
         .replace(/<[^>]+>/g, " ")
-        .replace(/[`*_~#$>|]/g, " ")
+        .replace(/[\x60*_~#$>|]/g, " ")
         .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, "")
         .replace(/\s+/g, " ")
         .replace(/\s+([,.;:!?])/g, "$1")
@@ -468,9 +512,16 @@
           `> Exported: ${exportedAt}`,
           `> Conversation: ${conversationId}`,
           `> Turns: ${turns.length}`,
-          `> Validation fingerprint: \`${diagnostics.fingerprint}\``,
-          "",
+          `> Validation fingerprint: \x60${diagnostics.fingerprint}\x60`,
         );
+
+        if (diagnostics.stoppedTurns?.length > 0) {
+          lines.push(
+            `> Stopped responses: ${diagnostics.stoppedTurns.length} (turns ${diagnostics.stoppedTurns.join(", ")})`,
+          );
+        }
+
+        lines.push("");
       }
 
       if (includeOutline) {
@@ -500,6 +551,7 @@
             turn.responseId ? `response=${turn.responseId}` : null,
             turn.candidateId ? `candidate=${turn.candidateId}` : null,
             turn.timestamp ? `timestamp=${turn.timestamp}` : null,
+            turn.assistantStopped ? "stopped=true" : null,
           ].filter(Boolean);
 
           lines.push(
@@ -522,7 +574,12 @@
           lines.push("## Gemini", "");
         }
 
-        lines.push(normalizeBlock(turn.assistantMarkdown), "");
+        const assistantBody = normalizeBlock(turn.assistantMarkdown);
+        lines.push(
+          assistantBody ||
+            (turn.assistantStopped ? "*[You stopped this response]*" : ""),
+          "",
+        );
       });
 
       return `${lines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim()}\n`;
@@ -632,7 +689,7 @@
   }
 
   function makeRequestId() {
-    return String(Math.floor(Math.random() * 9_000_000) + 1_000_000);
+    return String(Math.floor(Math.random() * 9000000) + 1000000);
   }
 
   function cloneForPageRealm(value) {
@@ -747,7 +804,7 @@
     link.click();
     link.remove();
 
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
   }
 
   function createUi() {
@@ -1073,7 +1130,7 @@
     shadow.append(style, stack);
     let toastTimer = null;
 
-    function showToast(message, kind = "success", duration = 8_000) {
+    function showToast(message, kind = "success", duration = 8000) {
       clearTimeout(toastTimer);
       toast.textContent = message;
       toast.dataset.kind = kind;
@@ -1142,8 +1199,12 @@
           pages: history.pages.length,
           ...diagnostics,
         });
+        const stoppedSuffix =
+          diagnostics.stoppedTurns.length > 0
+            ? ` (${diagnostics.stoppedTurns.length} stopped)`
+            : "";
         showToast(
-          `Exported ${turns.length} turns from ${history.pages.length} page${
+          `Exported ${turns.length} turns${stoppedSuffix} from ${history.pages.length} page${
             history.pages.length === 1 ? "" : "s"
           }. Validation: ${diagnostics.fingerprint}.`,
         );
@@ -1152,7 +1213,7 @@
         showToast(
           `Export stopped: ${error instanceof Error ? error.message : String(error)}`,
           "error",
-          15_000,
+          15000,
         );
       } finally {
         exportButton.disabled = false;
@@ -1197,5 +1258,5 @@
   }
 
   syncRoute();
-  setInterval(syncRoute, 1_000);
+  setInterval(syncRoute, 1000);
 })();
