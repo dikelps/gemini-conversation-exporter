@@ -549,8 +549,19 @@
           pages: history.pages.length,
           ...diagnostics,
         });
+        const details = [];
+        if (diagnostics.stoppedTurns?.length > 0) {
+          details.push(`${diagnostics.stoppedTurns.length} stopped`);
+        }
+        if (diagnostics.attachmentOnlyUserTurns?.length > 0) {
+          details.push(
+            `${diagnostics.attachmentOnlyUserTurns.length} attachment-only`,
+          );
+        }
+        const detailsSuffix =
+          details.length > 0 ? ` (${details.join(", ")})` : "";
         showToast(
-          `Exported ${turns.length} turns from ${history.pages.length} page${
+          `Exported ${turns.length} turns${detailsSuffix} from ${history.pages.length} page${
             history.pages.length === 1 ? "" : "s"
           }. Validation: ${diagnostics.fingerprint}.`,
         );

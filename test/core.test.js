@@ -7,6 +7,23 @@ const path = require("node:path");
 
 const Core = require("../src/core.js");
 
+function makeAttachment(name, mimeType = "text/plain") {
+  return [
+    null,
+    1,
+    name,
+    null,
+    null,
+    null,
+    null,
+    null,
+    1,
+    [1_700_000_000, 0],
+    null,
+    mimeType,
+  ];
+}
+
 function makeRawTurn({
   conversationId = "c_demo",
   responseId,
@@ -15,31 +32,52 @@ function makeRawTurn({
   parentCandidateId,
   user,
   assistant,
+  assistantParts = [assistant],
+  stopped = false,
+  turnAttachments = null,
+  priorAttachments = null,
   seconds,
 }) {
+  const userPayload =
+    turnAttachments !== null || priorAttachments !== null
+      ? [
+          user,
+          null,
+          null,
+          null,
+          [[null, null, null, turnAttachments, priorAttachments]],
+        ]
+      : [user];
+
+  const responsePayload = [
+    [
+      [
+        candidateId,
+        assistantParts,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        stopped ? null : "en",
+      ],
+    ],
+    null,
+    null,
+    candidateId,
+  ];
+
+  if (stopped) {
+    responsePayload.push(null, null, null, null, "US", true, true);
+  }
+
   return [
     [conversationId, responseId],
     [conversationId, parentResponseId, parentCandidateId],
-    [[user], 2, null, 0, "model"],
-    [
-      [
-        [
-          candidateId,
-          [assistant],
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          "en",
-        ],
-      ],
-      null,
-      null,
-      candidateId,
-    ],
+    [userPayload, 2, null, 0, "model"],
+    responsePayload,
     [seconds, 0],
   ];
 }
@@ -136,6 +174,140 @@ test("fails closed when a turn is incomplete", () => {
   assert.throws(
     () => Core.validateConversation(turns),
     /content was missing/,
+  );
+});
+
+test("allows user-stopped empty responses and renders a placeholder", () => {
+  const stopped = makeRawTurn({
+    responseId: "r_stopped",
+    parentResponseId: "r_seed",
+    candidateId: "rc_stopped",
+    parentCandidateId: "rc_seed",
+    user: "Run the analysis.",
+    assistant: "",
+    stopped: true,
+    seconds: 1_700_000_000,
+  });
+  const turns = Core.historyToChronologicalTurns([stopped]);
+  const diagnostics = Core.validateConversation(turns);
+  const markdown = Core.renderMarkdown({
+    title: "Stopped",
+    sourceUrl: "https://gemini.google.com/app/demo",
+    conversationId: "c_demo",
+    exportedAt: "2026-07-27T00:00:00.000Z",
+    turns,
+    diagnostics,
+  });
+
+  assert.equal(turns[0].assistantStopped, true);
+  assert.deepEqual(diagnostics.stoppedTurns, [1]);
+  assert.match(markdown, /^> Stopped responses: 1 \(turns 1\)$/m);
+  assert.match(markdown, /<!-- gemini-export: turn=1 .*stopped=true -->/);
+  assert.match(markdown, /\*\[You stopped this response\]\*/);
+});
+
+test("preserves partial text when a response is stopped mid-stream", () => {
+  const partialStopped = makeRawTurn({
+    responseId: "r_partial",
+    parentResponseId: "r_seed",
+    candidateId: "rc_partial",
+    parentCandidateId: "rc_seed",
+    user: "Explain this.",
+    assistant: "Partial answer",
+    stopped: true,
+    seconds: 1_700_000_050,
+  });
+  const turns = Core.historyToChronologicalTurns([partialStopped]);
+  const diagnostics = Core.validateConversation(turns);
+  const markdown = Core.renderMarkdown({
+    title: "Partial stop",
+    sourceUrl: "https://gemini.google.com/app/demo",
+    conversationId: "c_demo",
+    exportedAt: "2026-07-27T00:00:00.000Z",
+    turns,
+    diagnostics,
+  });
+
+  assert.deepEqual(diagnostics.stoppedTurns, [1]);
+  assert.match(markdown, /Partial answer/);
+  assert.doesNotMatch(markdown, /\*\[You stopped this response\]\*/);
+  assert.match(markdown, /<!-- gemini-export: turn=1 .*stopped=true -->/);
+});
+
+test("still fails closed when a stopped turn has a malformed candidate", () => {
+  const malformedStopped = makeRawTurn({
+    responseId: "r_bad_stopped",
+    parentResponseId: "r_seed",
+    candidateId: "rc_bad_stopped",
+    parentCandidateId: "rc_seed",
+    user: "Question",
+    assistantParts: null,
+    stopped: true,
+    seconds: 1_700_000_000,
+  });
+  const turns = Core.historyToChronologicalTurns([malformedStopped]);
+
+  assert.throws(
+    () => Core.validateConversation(turns),
+    /content was missing: turn 1 Gemini response/,
+  );
+});
+
+test("allows attachment-only user prompts and ignores prior thread attachments", () => {
+  const attachmentOnly = makeRawTurn({
+    responseId: "r_attach",
+    parentResponseId: "r_seed",
+    candidateId: "rc_attach",
+    parentCandidateId: "rc_seed",
+    user: "",
+    turnAttachments: [makeAttachment("capture.png", "image/png")],
+    priorAttachments: [makeAttachment("prior-log.txt", "text/plain")],
+    assistant: "Looks clean.",
+    seconds: 1_700_000_000,
+  });
+  const turns = Core.historyToChronologicalTurns([attachmentOnly]);
+  const diagnostics = Core.validateConversation(turns);
+  const markdown = Core.renderMarkdown({
+    title: "Attachment prompt",
+    sourceUrl: "https://gemini.google.com/app/demo",
+    conversationId: "c_demo",
+    exportedAt: "2026-07-27T00:00:00.000Z",
+    turns,
+    diagnostics,
+  });
+
+  assert.equal(turns[0].userAttachmentOnly, true);
+  assert.deepEqual(turns[0].userAttachments, [
+    { name: "capture.png", mimeType: "image/png" },
+  ]);
+  assert.deepEqual(diagnostics.attachmentOnlyUserTurns, [1]);
+  assert.match(markdown, /^> Attachment-only prompts: 1 \(turns 1\)$/m);
+  assert.match(
+    markdown,
+    /^1\. \[Turn 1 — Attached: capture\.png\]\(#turn-1\)$/m,
+  );
+  assert.match(markdown, /<!-- gemini-export: turn=1 .*attachment_only=true -->/);
+  assert.match(markdown, /\*\[Attached: capture\.png \(image\/png\)\]\*/);
+  assert.doesNotMatch(markdown, /prior-log\.txt/);
+});
+
+test("fails closed when an empty user turn only has prior thread attachments", () => {
+  const onlyPriorAttachments = makeRawTurn({
+    responseId: "r_empty_user",
+    parentResponseId: "r_seed",
+    candidateId: "rc_empty_user",
+    parentCandidateId: "rc_seed",
+    user: "",
+    turnAttachments: [],
+    priorAttachments: [makeAttachment("prior-log.txt", "text/plain")],
+    assistant: "Response",
+    seconds: 1_700_000_000,
+  });
+  const turns = Core.historyToChronologicalTurns([onlyPriorAttachments]);
+
+  assert.throws(
+    () => Core.validateConversation(turns),
+    /content was missing: turn 1 user message/,
   );
 });
 
