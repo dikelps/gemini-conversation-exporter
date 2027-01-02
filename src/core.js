@@ -181,19 +181,100 @@
       return Number.isNaN(date.getTime()) ? null : date.toISOString();
     }
 
+    function extractUserAttachments(rawTurn) {
+      const groups = rawTurn?.[2]?.[0]?.[4];
+      if (!Array.isArray(groups)) {
+        return [];
+      }
+
+      const attachments = [];
+      for (const group of groups) {
+        // Index 3 holds files attached on this turn; index 4 carries prior thread files.
+        const turnFiles = group?.[3];
+        if (!Array.isArray(turnFiles)) {
+          continue;
+        }
+
+        for (const file of turnFiles) {
+          if (
+            Array.isArray(file) &&
+            typeof file[2] === "string" &&
+            file[2].trim().length > 0
+          ) {
+            attachments.push({
+              name: file[2].trim(),
+              mimeType:
+                typeof file[11] === "string" && file[11].trim().length > 0
+                  ? file[11].trim()
+                  : null,
+            });
+          }
+        }
+      }
+
+      return attachments;
+    }
+
+    function formatAttachmentsMarkdown(attachments) {
+      if (!Array.isArray(attachments) || attachments.length === 0) {
+        return "";
+      }
+
+      const labels = attachments.map((item) =>
+        item.mimeType ? `${item.name} (${item.mimeType})` : item.name,
+      );
+      return `*[Attached: ${labels.join(", ")}]*`;
+    }
+
+    function hasTextContent(candidate) {
+      return (
+        Array.isArray(candidate) &&
+        typeof candidate?.[1]?.[0] === "string" &&
+        candidate[1][0].trim().length > 0
+      );
+    }
+
+    function isEmptyStoppedCandidate(rawTurn, candidate) {
+      return (
+        rawTurn?.[3]?.[10] === true &&
+        Array.isArray(candidate) &&
+        typeof candidate[0] === "string" &&
+        Array.isArray(candidate[1]) &&
+        candidate[1].length > 0 &&
+        candidate[1].every(
+          (part) => typeof part === "string" && part.trim().length === 0,
+        )
+      );
+    }
+
     function extractSelectedCandidate(rawTurn) {
       const candidates = rawTurn?.[3]?.[0];
       if (!Array.isArray(candidates)) {
         return null;
       }
 
-      return (
-        candidates.find(
+      const preferredCandidateId =
+        typeof rawTurn?.[3]?.[3] === "string" ? rawTurn[3][3] : null;
+
+      if (preferredCandidateId) {
+        const preferred = candidates.find(
           (candidate) =>
             Array.isArray(candidate) &&
-            typeof candidate?.[1]?.[0] === "string" &&
-            candidate[1][0].length > 0,
-        ) || null
+            candidate[0] === preferredCandidateId &&
+            (hasTextContent(candidate) ||
+              isEmptyStoppedCandidate(rawTurn, candidate)),
+        );
+        if (preferred) {
+          return preferred;
+        }
+      }
+
+      return (
+        candidates.find((candidate) => hasTextContent(candidate)) ||
+        candidates.find((candidate) =>
+          isEmptyStoppedCandidate(rawTurn, candidate),
+        ) ||
+        null
       );
     }
 
@@ -203,9 +284,18 @@
         `Gemini turn ${sourceIndex + 1} was not an array.`,
       );
 
-      const userMarkdown = rawTurn?.[2]?.[0]?.[0];
+      const rawUserText = rawTurn?.[2]?.[0]?.[0];
+      const userMarkdown = typeof rawUserText === "string" ? rawUserText : "";
+      const userAttachments = extractUserAttachments(rawTurn);
+      const userAttachmentOnly =
+        typeof rawUserText === "string" &&
+        userMarkdown.trim().length === 0 &&
+        userAttachments.length > 0;
+
       const candidate = extractSelectedCandidate(rawTurn);
       const assistantMarkdown = candidate?.[1]?.[0];
+      const assistantStopped =
+        rawTurn?.[3]?.[10] === true && candidate !== null;
 
       return {
         conversationId:
@@ -222,10 +312,12 @@
             : rawTurn?.[3]?.[3] || null,
         parentCandidateId:
           typeof rawTurn?.[1]?.[2] === "string" ? rawTurn[1][2] : null,
-        userMarkdown:
-          typeof userMarkdown === "string" ? userMarkdown : "",
+        userMarkdown,
+        userAttachments,
+        userAttachmentOnly,
         assistantMarkdown:
           typeof assistantMarkdown === "string" ? assistantMarkdown : "",
+        assistantStopped,
         timestamp: timestampToIso(rawTurn?.[4]),
         sourceIndex,
       };
@@ -277,6 +369,8 @@
       invariant(turns.length > 0, "Gemini returned no conversation turns.");
 
       const missing = [];
+      const stoppedTurns = [];
+      const attachmentOnlyUserTurns = [];
       const responseIds = new Set();
       const duplicateResponseIds = [];
       const bodyFingerprints = new Set();
@@ -286,10 +380,16 @@
       const markdownWarnings = [];
 
       turns.forEach((turn, index) => {
-        if (!turn.userMarkdown.trim()) {
+        if (turn.userAttachmentOnly) {
+          attachmentOnlyUserTurns.push(index + 1);
+        }
+        if (!turn.userMarkdown.trim() && !turn.userAttachmentOnly) {
           missing.push(`turn ${index + 1} user message`);
         }
-        if (!turn.assistantMarkdown.trim()) {
+        if (turn.assistantStopped) {
+          stoppedTurns.push(index + 1);
+        }
+        if (!turn.assistantMarkdown.trim() && !turn.assistantStopped) {
           missing.push(`turn ${index + 1} Gemini response`);
         }
 
@@ -300,8 +400,15 @@
           responseIds.add(turn.responseId);
         }
 
+        const userSignature =
+          turn.userMarkdown ||
+          (turn.userAttachmentOnly && Array.isArray(turn.userAttachments)
+            ? turn.userAttachments.map((item) => item.name).join("\u0002")
+            : "");
+        const assistantSignature =
+          turn.assistantMarkdown || (turn.assistantStopped ? "[stopped]" : "");
         const bodyFingerprint = fnv1a(
-          `${turn.userMarkdown}\u0000${turn.assistantMarkdown}`,
+          `${userSignature}\u0000${assistantSignature}`,
         );
         if (bodyFingerprints.has(bodyFingerprint)) {
           duplicateBodies.push(index + 1);
@@ -365,15 +472,24 @@
 
       const fingerprint = fnv1a(
         turns
-          .map(
-            (turn) =>
-              `${turn.responseId || ""}\u0000${turn.userMarkdown}\u0000${turn.assistantMarkdown}`,
-          )
+          .map((turn) => {
+            const userPart =
+              turn.userMarkdown ||
+              (turn.userAttachmentOnly && Array.isArray(turn.userAttachments)
+                ? turn.userAttachments.map((item) => item.name).join("\u0002")
+                : "");
+            const assistantPart =
+              turn.assistantMarkdown ||
+              (turn.assistantStopped ? "[stopped]" : "");
+            return `${turn.responseId || ""}\u0000${userPart}\u0000${assistantPart}`;
+          })
           .join("\u0001"),
       );
 
       return {
         turnCount: turns.length,
+        stoppedTurns,
+        attachmentOnlyUserTurns,
         duplicateBodies,
         timestampRegressions,
         markdownWarnings,
@@ -447,15 +563,33 @@
           `> Conversation: ${conversationId}`,
           `> Turns: ${turns.length}`,
           `> Validation fingerprint: \`${diagnostics.fingerprint}\``,
-          "",
         );
+
+        if (diagnostics?.stoppedTurns?.length > 0) {
+          lines.push(
+            `> Stopped responses: ${diagnostics.stoppedTurns.length} (turns ${diagnostics.stoppedTurns.join(", ")})`,
+          );
+        }
+        if (diagnostics?.attachmentOnlyUserTurns?.length > 0) {
+          lines.push(
+            `> Attachment-only prompts: ${diagnostics.attachmentOnlyUserTurns.length} (turns ${diagnostics.attachmentOnlyUserTurns.join(", ")})`,
+          );
+        }
+
+        lines.push("");
       }
 
       if (includeOutline) {
         lines.push("## Conversation outline", "");
         turns.forEach((turn, index) => {
           const number = index + 1;
-          const preview = turnPreview(turn.userMarkdown);
+          const preview =
+            turnPreview(turn.userMarkdown) ||
+            (turn.userAttachmentOnly && Array.isArray(turn.userAttachments)
+              ? turnPreview(
+                  `Attached: ${turn.userAttachments.map((item) => item.name).join(", ")}`,
+                )
+              : "");
           const label = preview
             ? `Turn ${number} — ${preview}`
             : `Turn ${number}`;
@@ -478,6 +612,8 @@
             turn.responseId ? `response=${turn.responseId}` : null,
             turn.candidateId ? `candidate=${turn.candidateId}` : null,
             turn.timestamp ? `timestamp=${turn.timestamp}` : null,
+            turn.userAttachmentOnly ? "attachment_only=true" : null,
+            turn.assistantStopped ? "stopped=true" : null,
           ].filter(Boolean);
 
           lines.push(
@@ -492,7 +628,14 @@
           lines.push("## User", "");
         }
 
-        lines.push(normalizeBlock(turn.userMarkdown), "");
+        const userBody = normalizeBlock(turn.userMarkdown);
+        lines.push(
+          userBody ||
+            (turn.userAttachmentOnly
+              ? formatAttachmentsMarkdown(turn.userAttachments)
+              : ""),
+          "",
+        );
 
         if (includeOutline) {
           lines.push("### Gemini", "");
@@ -500,7 +643,12 @@
           lines.push("## Gemini", "");
         }
 
-        lines.push(normalizeBlock(turn.assistantMarkdown), "");
+        const assistantBody = normalizeBlock(turn.assistantMarkdown);
+        lines.push(
+          assistantBody ||
+            (turn.assistantStopped ? "*[You stopped this response]*" : ""),
+          "",
+        );
       });
 
       return `${lines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim()}\n`;

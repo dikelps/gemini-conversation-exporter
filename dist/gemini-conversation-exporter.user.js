@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Gemini Conversation Exporter (PR Candidate Test)
+// @name         Gemini Conversation Exporter
 // @namespace    local.gemini-web-exporter
-// @version      0.1.10
-// @description  Export the current Gemini conversation as validated Markdown, recognizing user-stopped responses without relaxing fail-closed validation.
+// @version      0.1.8
+// @description  Export the current Gemini conversation as validated Markdown using Gemini's own paginated history data.
 // @author       dikelps
 // @license      MIT
 // @homepageURL  https://github.com/dikelps/gemini-conversation-exporter
@@ -197,10 +197,55 @@
 
       const seconds = Number(timestampTuple[0]);
       const nanoseconds = Number(timestampTuple[1] || 0);
-      const milliseconds = seconds * 1000 + nanoseconds / 1000000;
+      const milliseconds = seconds * 1000 + nanoseconds / 1_000_000;
       const date = new Date(milliseconds);
 
       return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    }
+
+    function extractUserAttachments(rawTurn) {
+      const groups = rawTurn?.[2]?.[0]?.[4];
+      if (!Array.isArray(groups)) {
+        return [];
+      }
+
+      const attachments = [];
+      for (const group of groups) {
+        // Index 3 holds files attached on this turn; index 4 carries prior thread files.
+        const turnFiles = group?.[3];
+        if (!Array.isArray(turnFiles)) {
+          continue;
+        }
+
+        for (const file of turnFiles) {
+          if (
+            Array.isArray(file) &&
+            typeof file[2] === "string" &&
+            file[2].trim().length > 0
+          ) {
+            attachments.push({
+              name: file[2].trim(),
+              mimeType:
+                typeof file[11] === "string" && file[11].trim().length > 0
+                  ? file[11].trim()
+                  : null,
+            });
+          }
+        }
+      }
+
+      return attachments;
+    }
+
+    function formatAttachmentsMarkdown(attachments) {
+      if (!Array.isArray(attachments) || attachments.length === 0) {
+        return "";
+      }
+
+      const labels = attachments.map((item) =>
+        item.mimeType ? `${item.name} (${item.mimeType})` : item.name,
+      );
+      return `*[Attached: ${labels.join(", ")}]*`;
     }
 
     function hasTextContent(candidate) {
@@ -261,7 +306,14 @@
         `Gemini turn ${sourceIndex + 1} was not an array.`,
       );
 
-      const userMarkdown = rawTurn?.[2]?.[0]?.[0];
+      const rawUserText = rawTurn?.[2]?.[0]?.[0];
+      const userMarkdown = typeof rawUserText === "string" ? rawUserText : "";
+      const userAttachments = extractUserAttachments(rawTurn);
+      const userAttachmentOnly =
+        typeof rawUserText === "string" &&
+        userMarkdown.trim().length === 0 &&
+        userAttachments.length > 0;
+
       const candidate = extractSelectedCandidate(rawTurn);
       const assistantMarkdown = candidate?.[1]?.[0];
       const assistantStopped =
@@ -282,8 +334,9 @@
             : rawTurn?.[3]?.[3] || null,
         parentCandidateId:
           typeof rawTurn?.[1]?.[2] === "string" ? rawTurn[1][2] : null,
-        userMarkdown:
-          typeof userMarkdown === "string" ? userMarkdown : "",
+        userMarkdown,
+        userAttachments,
+        userAttachmentOnly,
         assistantMarkdown:
           typeof assistantMarkdown === "string" ? assistantMarkdown : "",
         assistantStopped,
@@ -339,6 +392,7 @@
 
       const missing = [];
       const stoppedTurns = [];
+      const attachmentOnlyUserTurns = [];
       const responseIds = new Set();
       const duplicateResponseIds = [];
       const bodyFingerprints = new Set();
@@ -348,7 +402,10 @@
       const markdownWarnings = [];
 
       turns.forEach((turn, index) => {
-        if (!turn.userMarkdown.trim()) {
+        if (turn.userAttachmentOnly) {
+          attachmentOnlyUserTurns.push(index + 1);
+        }
+        if (!turn.userMarkdown.trim() && !turn.userAttachmentOnly) {
           missing.push(`turn ${index + 1} user message`);
         }
         if (turn.assistantStopped) {
@@ -365,8 +422,15 @@
           responseIds.add(turn.responseId);
         }
 
+        const userSignature =
+          turn.userMarkdown ||
+          (turn.userAttachmentOnly && Array.isArray(turn.userAttachments)
+            ? turn.userAttachments.map((item) => item.name).join("\u0002")
+            : "");
+        const assistantSignature =
+          turn.assistantMarkdown || (turn.assistantStopped ? "[stopped]" : "");
         const bodyFingerprint = fnv1a(
-          `${turn.userMarkdown}\u0000${turn.assistantMarkdown}`,
+          `${userSignature}\u0000${assistantSignature}`,
         );
         if (bodyFingerprints.has(bodyFingerprint)) {
           duplicateBodies.push(index + 1);
@@ -400,7 +464,7 @@
           ["user", turn.userMarkdown],
           ["Gemini", turn.assistantMarkdown],
         ]) {
-          if (countOccurrences(markdown, /\x60{3}/g) % 2 !== 0) {
+          if (countOccurrences(markdown, /```/g) % 2 !== 0) {
             markdownWarnings.push(
               `turn ${index + 1} ${role} text has an unbalanced code fence`,
             );
@@ -430,16 +494,24 @@
 
       const fingerprint = fnv1a(
         turns
-          .map(
-            (turn) =>
-              `${turn.responseId || ""}\u0000${turn.userMarkdown}\u0000${turn.assistantMarkdown}`,
-          )
+          .map((turn) => {
+            const userPart =
+              turn.userMarkdown ||
+              (turn.userAttachmentOnly && Array.isArray(turn.userAttachments)
+                ? turn.userAttachments.map((item) => item.name).join("\u0002")
+                : "");
+            const assistantPart =
+              turn.assistantMarkdown ||
+              (turn.assistantStopped ? "[stopped]" : "");
+            return `${turn.responseId || ""}\u0000${userPart}\u0000${assistantPart}`;
+          })
           .join("\u0001"),
       );
 
       return {
         turnCount: turns.length,
         stoppedTurns,
+        attachmentOnlyUserTurns,
         duplicateBodies,
         timestampRegressions,
         markdownWarnings,
@@ -460,11 +532,11 @@
     function turnPreview(markdown, maxLength = 72) {
       const plainText = normalizeBlock(markdown)
         .replace(/<!--[\s\S]*?-->/g, " ")
-        .replace(/\x60{3}[^\n]*\n?/g, " ")
+        .replace(/```[^\n]*\n?/g, " ")
         .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
         .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
         .replace(/<[^>]+>/g, " ")
-        .replace(/[\x60*_~#$>|]/g, " ")
+        .replace(/[`*_~#$>|]/g, " ")
         .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, "")
         .replace(/\s+/g, " ")
         .replace(/\s+([,.;:!?])/g, "$1")
@@ -512,12 +584,17 @@
           `> Exported: ${exportedAt}`,
           `> Conversation: ${conversationId}`,
           `> Turns: ${turns.length}`,
-          `> Validation fingerprint: \x60${diagnostics.fingerprint}\x60`,
+          `> Validation fingerprint: \`${diagnostics.fingerprint}\``,
         );
 
-        if (diagnostics.stoppedTurns?.length > 0) {
+        if (diagnostics?.stoppedTurns?.length > 0) {
           lines.push(
             `> Stopped responses: ${diagnostics.stoppedTurns.length} (turns ${diagnostics.stoppedTurns.join(", ")})`,
+          );
+        }
+        if (diagnostics?.attachmentOnlyUserTurns?.length > 0) {
+          lines.push(
+            `> Attachment-only prompts: ${diagnostics.attachmentOnlyUserTurns.length} (turns ${diagnostics.attachmentOnlyUserTurns.join(", ")})`,
           );
         }
 
@@ -528,7 +605,13 @@
         lines.push("## Conversation outline", "");
         turns.forEach((turn, index) => {
           const number = index + 1;
-          const preview = turnPreview(turn.userMarkdown);
+          const preview =
+            turnPreview(turn.userMarkdown) ||
+            (turn.userAttachmentOnly && Array.isArray(turn.userAttachments)
+              ? turnPreview(
+                  `Attached: ${turn.userAttachments.map((item) => item.name).join(", ")}`,
+                )
+              : "");
           const label = preview
             ? `Turn ${number} — ${preview}`
             : `Turn ${number}`;
@@ -551,6 +634,7 @@
             turn.responseId ? `response=${turn.responseId}` : null,
             turn.candidateId ? `candidate=${turn.candidateId}` : null,
             turn.timestamp ? `timestamp=${turn.timestamp}` : null,
+            turn.userAttachmentOnly ? "attachment_only=true" : null,
             turn.assistantStopped ? "stopped=true" : null,
           ].filter(Boolean);
 
@@ -566,7 +650,14 @@
           lines.push("## User", "");
         }
 
-        lines.push(normalizeBlock(turn.userMarkdown), "");
+        const userBody = normalizeBlock(turn.userMarkdown);
+        lines.push(
+          userBody ||
+            (turn.userAttachmentOnly
+              ? formatAttachmentsMarkdown(turn.userAttachments)
+              : ""),
+          "",
+        );
 
         if (includeOutline) {
           lines.push("### Gemini", "");
@@ -689,7 +780,7 @@
   }
 
   function makeRequestId() {
-    return String(Math.floor(Math.random() * 9000000) + 1000000);
+    return String(Math.floor(Math.random() * 9_000_000) + 1_000_000);
   }
 
   function cloneForPageRealm(value) {
@@ -804,7 +895,7 @@
     link.click();
     link.remove();
 
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
   }
 
   function createUi() {
@@ -1130,7 +1221,7 @@
     shadow.append(style, stack);
     let toastTimer = null;
 
-    function showToast(message, kind = "success", duration = 8000) {
+    function showToast(message, kind = "success", duration = 8_000) {
       clearTimeout(toastTimer);
       toast.textContent = message;
       toast.dataset.kind = kind;
@@ -1199,12 +1290,19 @@
           pages: history.pages.length,
           ...diagnostics,
         });
-        const stoppedSuffix =
-          diagnostics.stoppedTurns.length > 0
-            ? ` (${diagnostics.stoppedTurns.length} stopped)`
-            : "";
+        const details = [];
+        if (diagnostics.stoppedTurns?.length > 0) {
+          details.push(`${diagnostics.stoppedTurns.length} stopped`);
+        }
+        if (diagnostics.attachmentOnlyUserTurns?.length > 0) {
+          details.push(
+            `${diagnostics.attachmentOnlyUserTurns.length} attachment-only`,
+          );
+        }
+        const detailsSuffix =
+          details.length > 0 ? ` (${details.join(", ")})` : "";
         showToast(
-          `Exported ${turns.length} turns${stoppedSuffix} from ${history.pages.length} page${
+          `Exported ${turns.length} turns${detailsSuffix} from ${history.pages.length} page${
             history.pages.length === 1 ? "" : "s"
           }. Validation: ${diagnostics.fingerprint}.`,
         );
@@ -1213,7 +1311,7 @@
         showToast(
           `Export stopped: ${error instanceof Error ? error.message : String(error)}`,
           "error",
-          15000,
+          15_000,
         );
       } finally {
         exportButton.disabled = false;
@@ -1258,5 +1356,5 @@
   }
 
   syncRoute();
-  setInterval(syncRoute, 1000);
+  setInterval(syncRoute, 1_000);
 })();
